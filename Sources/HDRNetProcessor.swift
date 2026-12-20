@@ -70,7 +70,7 @@ final class HDRNetProcessor {
     private func make2DTexture(width: Int, height: Int, format: MTLPixelFormat) -> MTLTexture? {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
         desc.usage = [.shaderRead, .shaderWrite]
-        desc.storageMode = .shared
+        desc.storageMode = .private
         return device.makeTexture(descriptor: desc)
     }
 

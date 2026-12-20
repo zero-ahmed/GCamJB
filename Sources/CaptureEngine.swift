@@ -129,6 +129,7 @@ final class CaptureEngine: NSObject {
 
         if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
             photoOutput.isHighResolutionCaptureEnabled = true
+            photoOutput.maxPhotoQualityPrioritization = .balanced
             session.addOutput(photoOutput)
         }
 
@@ -323,6 +324,8 @@ final class CaptureEngine: NSObject {
                     photoSettings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
                 }
                 photoSettings.isHighResolutionPhotoEnabled = true
+                // Prioritize capture speed on secondary burst frames so Apple's ISP doesn't add 1.5s/frame lag
+                photoSettings.photoQualityPrioritization = (i == 0) ? .balanced : .speed
                 self.photoOutput.capturePhoto(with: photoSettings, delegate: self)
             }
         }

@@ -1,6 +1,6 @@
 Package: com.zeroahmed.gcamjb
 Name: GCamJB
-Version: 0.1.1
+Version: 0.2.0
 Architecture: iphoneos-arm64
 Description: Computational GCam-style pro photo & cinema video camera for jailbroken iPhone 7/8/X (HDR+, HDRNet, ZSL, 24fps 180-deg shutter, manual overrides)
 Maintainer: zeroahmed

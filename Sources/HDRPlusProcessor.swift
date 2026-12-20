@@ -9,6 +9,7 @@ import Photos
 final class HDRPlusProcessor {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
+    private let seedPipeline: MTLComputePipelineState?
     private let mergePipeline: MTLComputePipelineState?
     private let normalizePipeline: MTLComputePipelineState?
     private let sharpenPipeline: MTLComputePipelineState?
@@ -18,6 +19,12 @@ final class HDRPlusProcessor {
         self.device = device
         self.commandQueue = device.makeCommandQueue()!
         self.ciContext = CIContext(mtlDevice: device)
+
+        if let fn = library?.makeFunction(name: "hdrPlusSeed") {
+            self.seedPipeline = try? device.makeComputePipelineState(function: fn)
+        } else {
+            self.seedPipeline = nil
+        }
 
         if let fn = library?.makeFunction(name: "hdrPlusRobustMerge") {
             self.mergePipeline = try? device.makeComputePipelineState(function: fn)
@@ -39,7 +46,7 @@ final class HDRPlusProcessor {
     }
 
     /// Merges a burst of RAW/DNG or processed CGImage frames using motion-robust
-    /// L1/Gaussian rejection on the GPU, then optionally applies HDRNet + sharpen/denoise.
+    /// L1/Gaussian rejection on the GPU in a SINGLE command buffer (no intermediate stalls).
     func mergeAndDevelop(
         frames: [CIImage],
         superRes2x: Bool,
@@ -59,13 +66,16 @@ final class HDRPlusProcessor {
             let width = max(1, Int(targetExtent.width))
             let height = max(1, Int(targetExtent.height))
 
-            // Single-frame fallback or missing pipeline
+            // Single-frame fast path
             guard frames.count > 1,
+                  let seedPSO = self.seedPipeline,
                   let mergePSO = self.mergePipeline,
-                  let refTex = self.makeTexture(from: refImage, width: width, height: height),
-                  let accumTex = self.makeEmptyTexture(width: width, height: height, pixelFormat: .rgba16Float),
-                  let weightTex = self.makeEmptyTexture(width: width, height: height, pixelFormat: .r16Float),
-                  let cmd = self.commandQueue.makeCommandBuffer() else {
+                  let normPSO = self.normalizePipeline,
+                  let cmd = self.commandQueue.makeCommandBuffer(),
+                  let refTex = self.makePrivateTexture(width: width, height: height, pixelFormat: .rgba16Float),
+                  let accumTex = self.makePrivateTexture(width: width, height: height, pixelFormat: .rgba16Float),
+                  let weightTex = self.makePrivateTexture(width: width, height: height, pixelFormat: .r16Float),
+                  let normTex = self.makePrivateTexture(width: width, height: height, pixelFormat: .rgba16Float) else {
                 var single = refImage
                 if let hdrNet = hdrNet, settings.enableHDRNet {
                     single = hdrNet.enhance(
@@ -80,14 +90,27 @@ final class HDRPlusProcessor {
                 return
             }
 
-            // Initialize accum with reference frame weight = 1.0
-            self.seedAccumulator(refTex: refTex, accumTex: accumTex, weightTex: weightTex, cmd: cmd)
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            let grid = MTLSize(width: (width + 15) / 16, height: (height + 15) / 16, depth: 1)
 
-            var noiseSigma: Float = 0.04
+            // Encode reference render + GPU seed (zero CPU buffer upload!)
+            self.ciContext.render(refImage, to: refTex, commandBuffer: cmd, bounds: targetExtent, colorSpace: colorSpace)
+            if let enc = cmd.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(seedPSO)
+                enc.setTexture(refTex, index: 0)
+                enc.setTexture(accumTex, index: 1)
+                enc.setTexture(weightTex, index: 2)
+                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                enc.endEncoding()
+            }
+
+            // Encode every alternate frame merge in the same command buffer
+            var noiseSigma: Float = 0.045
             var shift = SIMD2<Float>(0, 0)
-
             for idx in 1..<frames.count {
-                guard let altTex = self.makeTexture(from: frames[idx], width: width, height: height) else { continue }
+                guard let altTex = self.makePrivateTexture(width: width, height: height, pixelFormat: .rgba16Float) else { continue }
+                self.ciContext.render(frames[idx], to: altTex, commandBuffer: cmd, bounds: frames[idx].extent, colorSpace: colorSpace)
                 if let enc = cmd.makeComputeCommandEncoder() {
                     enc.setComputePipelineState(mergePSO)
                     enc.setTexture(refTex, index: 0)
@@ -96,25 +119,33 @@ final class HDRPlusProcessor {
                     enc.setTexture(weightTex, index: 3)
                     enc.setBytes(&noiseSigma, length: MemoryLayout<Float>.size, index: 0)
                     enc.setBytes(&shift, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
-
-                    let tg = MTLSize(width: 16, height: 16, depth: 1)
-                    let grid = MTLSize(width: (width + 15) / 16, height: (height + 15) / 16, depth: 1)
                     enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
                     enc.endEncoding()
                 }
             }
 
+            // Normalize on GPU inside the same command buffer
+            if let enc = cmd.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(normPSO)
+                enc.setTexture(accumTex, index: 0)
+                enc.setTexture(weightTex, index: 1)
+                enc.setTexture(normTex, index: 2)
+                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                enc.endEncoding()
+            }
+
+            // Single commit & wait for the ENTIRE HDR+ burst stack
             cmd.commit()
             cmd.waitUntilCompleted()
 
-            guard var mergedCI = self.normalizeAccumulator(accumTex: accumTex, weightTex: weightTex, extent: targetExtent) else {
+            guard var mergedCI = CIImage(mtlTexture: normTex, options: [.colorSpace: colorSpace])?
+                .cropped(to: CGRect(x: 0, y: 0, width: width, height: height)) else {
                 DispatchQueue.main.async { completion(self.renderUIImage(from: refImage)) }
                 return
             }
 
             if superRes2x {
-                let scale = CGAffineTransform(scaleX: 1.5, y: 1.5)
-                mergedCI = mergedCI.transformed(by: scale)
+                mergedCI = mergedCI.transformed(by: CGAffineTransform(scaleX: 1.5, y: 1.5))
             }
 
             if let hdrNet = hdrNet, settings.enableHDRNet {
@@ -126,25 +157,28 @@ final class HDRPlusProcessor {
                 )
             }
 
-            if let sharpenPSO = self.sharpenPipeline,
-               let inTex = self.makeTexture(from: mergedCI, width: Int(mergedCI.extent.width), height: Int(mergedCI.extent.height)),
-               let outTex = self.makeEmptyTexture(width: inTex.width, height: inTex.height, pixelFormat: .rgba16Float),
-               let sCmd = self.commandQueue.makeCommandBuffer(),
-               let enc = sCmd.makeComputeCommandEncoder() {
-                var sh = settings.sharpenStrength
-                var dn = settings.denoiseStrength
-                enc.setComputePipelineState(sharpenPSO)
-                enc.setTexture(inTex, index: 0)
-                enc.setTexture(outTex, index: 1)
-                enc.setBytes(&sh, length: MemoryLayout<Float>.size, index: 0)
-                enc.setBytes(&dn, length: MemoryLayout<Float>.size, index: 1)
-                let tg = MTLSize(width: 16, height: 16, depth: 1)
-                let grid = MTLSize(width: (inTex.width + 15) / 16, height: (inTex.height + 15) / 16, depth: 1)
-                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
-                enc.endEncoding()
+            // Skip expensive 3×3 sharpen/denoise loop if both sliders are near zero
+            if (settings.sharpenStrength > 0.05 || settings.denoiseStrength > 0.05),
+               let sharpenPSO = self.sharpenPipeline,
+               let inTex = self.makePrivateTexture(width: Int(mergedCI.extent.width), height: Int(mergedCI.extent.height), pixelFormat: .rgba16Float),
+               let outTex = self.makePrivateTexture(width: inTex.width, height: inTex.height, pixelFormat: .rgba16Float),
+               let sCmd = self.commandQueue.makeCommandBuffer() {
+                self.ciContext.render(mergedCI, to: inTex, commandBuffer: sCmd, bounds: mergedCI.extent, colorSpace: colorSpace)
+                if let enc = sCmd.makeComputeCommandEncoder() {
+                    var sh = settings.sharpenStrength
+                    var dn = settings.denoiseStrength
+                    enc.setComputePipelineState(sharpenPSO)
+                    enc.setTexture(inTex, index: 0)
+                    enc.setTexture(outTex, index: 1)
+                    enc.setBytes(&sh, length: MemoryLayout<Float>.size, index: 0)
+                    enc.setBytes(&dn, length: MemoryLayout<Float>.size, index: 1)
+                    let sGrid = MTLSize(width: (inTex.width + 15) / 16, height: (inTex.height + 15) / 16, depth: 1)
+                    enc.dispatchThreadgroups(sGrid, threadsPerThreadgroup: tg)
+                    enc.endEncoding()
+                }
                 sCmd.commit()
                 sCmd.waitUntilCompleted()
-                if let ci = CIImage(mtlTexture: outTex, options: [.colorSpace: CGColorSpaceCreateDeviceRGB()]) {
+                if let ci = CIImage(mtlTexture: outTex, options: [.colorSpace: colorSpace]) {
                     mergedCI = ci
                 }
             }
@@ -154,59 +188,7 @@ final class HDRPlusProcessor {
         }
     }
 
-    private func seedAccumulator(refTex: MTLTexture, accumTex: MTLTexture, weightTex: MTLTexture, cmd: MTLCommandBuffer) {
-        if let blit = cmd.makeBlitCommandEncoder() {
-            blit.copy(from: refTex,
-                      sourceSlice: 0,
-                      sourceLevel: 0,
-                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                      sourceSize: MTLSize(width: refTex.width, height: refTex.height, depth: 1),
-                      to: accumTex,
-                      destinationSlice: 0,
-                      destinationLevel: 0,
-                      destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.endEncoding()
-        }
-        // Weight texture seeded at 1.0 by normalize fallback when prevW == 0
-        let ones = [Float16](repeating: 1.0, count: weightTex.width * weightTex.height)
-        ones.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                weightTex.replace(
-                    region: MTLRegionMake2D(0, 0, weightTex.width, weightTex.height),
-                    mipmapLevel: 0,
-                    withBytes: base,
-                    bytesPerRow: weightTex.width * MemoryLayout<Float16>.size
-                )
-            }
-        }
-    }
-
-    private func normalizeAccumulator(accumTex: MTLTexture, weightTex: MTLTexture, extent: CGRect) -> CIImage? {
-        if let normPSO = normalizePipeline,
-           let normTex = makeEmptyTexture(width: accumTex.width, height: accumTex.height, pixelFormat: .rgba16Float),
-           let cmd = commandQueue.makeCommandBuffer(),
-           let enc = cmd.makeComputeCommandEncoder() {
-            enc.setComputePipelineState(normPSO)
-            enc.setTexture(accumTex, index: 0)
-            enc.setTexture(weightTex, index: 1)
-            enc.setTexture(normTex, index: 2)
-            let tg = MTLSize(width: 16, height: 16, depth: 1)
-            let grid = MTLSize(width: (accumTex.width + 15) / 16, height: (accumTex.height + 15) / 16, depth: 1)
-            enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
-            enc.endEncoding()
-            cmd.commit()
-            cmd.waitUntilCompleted()
-            if let normCI = CIImage(mtlTexture: normTex, options: [.colorSpace: CGColorSpaceCreateDeviceRGB()]) {
-                return normCI.cropped(to: CGRect(x: 0, y: 0, width: extent.width, height: extent.height))
-            }
-        }
-        guard let accCI = CIImage(mtlTexture: accumTex, options: [.colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
-            return nil
-        }
-        return accCI.cropped(to: CGRect(x: 0, y: 0, width: extent.width, height: extent.height))
-    }
-
-    private func makeEmptyTexture(width: Int, height: Int, pixelFormat: MTLPixelFormat) -> MTLTexture? {
+    private func makePrivateTexture(width: Int, height: Int, pixelFormat: MTLPixelFormat) -> MTLTexture? {
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat,
             width: width,
@@ -214,23 +196,8 @@ final class HDRPlusProcessor {
             mipmapped: false
         )
         desc.usage = [.shaderRead, .shaderWrite]
-        desc.storageMode = .shared
+        desc.storageMode = .private
         return device.makeTexture(descriptor: desc)
-    }
-
-    private func makeTexture(from image: CIImage, width: Int, height: Int) -> MTLTexture? {
-        guard let tex = makeEmptyTexture(width: width, height: height, pixelFormat: .rgba16Float),
-              let cmd = commandQueue.makeCommandBuffer() else { return nil }
-        ciContext.render(
-            image,
-            to: tex,
-            commandBuffer: cmd,
-            bounds: image.extent,
-            colorSpace: CGColorSpaceCreateDeviceRGB()
-        )
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        return tex
     }
 
     private func renderUIImage(from image: CIImage) -> UIImage? {

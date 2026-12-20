@@ -141,6 +141,18 @@ enum MetalShadersSource {
         atomic_fetch_add_explicit(&bins[idx], 1u, memory_order_relaxed);
     }
 
+    // HDR+ Seed Accumulator directly on GPU (eliminates 24MB CPU Float16 upload)
+    kernel void hdrPlusSeed(
+        texture2d<float, access::read> refTex [[texture(0)]],
+        texture2d<float, access::write> accumTex [[texture(1)]],
+        texture2d<float, access::write> weightTex [[texture(2)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= refTex.get_width() || gid.y >= refTex.get_height()) return;
+        accumTex.write(refTex.read(gid), gid);
+        weightTex.write(float4(1.0, 0.0, 0.0, 1.0), gid);
+    }
+
     // HDR+ Robust Temporal Merge (rejects moving/ghosted pixels via weighted L1 distance)
     kernel void hdrPlusRobustMerge(
         texture2d<float, access::read> refTex [[texture(0)]],

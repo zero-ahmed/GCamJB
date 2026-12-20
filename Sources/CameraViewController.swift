@@ -8,23 +8,48 @@ final class CameraViewController: UIViewController {
     private let previewRenderer = MetalPreviewRenderer()
     private let settings = SettingsStore.shared
 
+    private let previewContainer = UIView()
     private var mtkView: MTKView?
     private var fallbackPreviewLayer: AVCaptureVideoPreviewLayer?
-    private let previewContainer = UIView()
+
+    private let shutterFlashView = UIView()
     private let framingGuideView = FramingGuideView()
     private let horizonLevelView = HorizonLevelView()
     private let histogramView = HistogramView()
     private let vuMeterView = AudioVUMeterView()
-    private let statusLabel = UILabel()
+
+    // iOS 18 Top Chrome
+    private let topBar = UIView()
+    private let rawPill = UIButton(type: .system)
+    private let chevronButton = UIButton(type: .system)
+    private let hdrPill = UIButton(type: .system)
     private let proButton = UIButton(type: .system)
-    private let lensButton = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
-    private let modeControl = UISegmentedControl(items: CaptureMode.allCases.map { $0.rawValue })
+
+    // Floating status pill (only visible while capturing/merging/recording)
+    private let statusPill = UILabel()
+    private var statusHideWorkItem: DispatchWorkItem?
+
+    // Collapsible Pro drawer
+    private let proDrawer = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
     private let dialsView = ControlDialsView()
-    private let shutterButton = UIButton(type: .custom)
+    private var proDrawerVisible = false
+
+    // iOS 18 Bottom Chrome
+    private let bottomBar = UIView()
+    private let lensPillStack = UIStackView()
+    private let lens1xBtn = UIButton(type: .system)
+    private let lens2xBtn = UIButton(type: .system)
+    private let modeButtonsStack = UIStackView()
+    private var modeButtons: [CaptureMode: UIButton] = [:]
+    private let shutterOuterRing = UIView()
+    private let shutterInnerButton = UIButton(type: .custom)
     private let thumbnailView = UIImageView()
+    private let proDrawerToggleBtn = UIButton(type: .system)
 
     private var isRecordingVideo = false
+    private let iosYellow = UIColor(red: 1.0, green: 0.84, blue: 0.04, alpha: 1.0) // #FFD60A
+    private let haptic = UIImpactFeedbackGenerator(style: .medium)
 
     override var prefersStatusBarHidden: Bool { true }
 
@@ -34,10 +59,15 @@ final class CameraViewController: UIViewController {
 
         setupPreview()
         setupOverlays()
-        setupControls()
+        setupTopBar()
+        setupProDrawer()
+        setupBottomBar()
         wireCallbacks()
 
         captureEngine.attachMetal(renderer: previewRenderer)
+        updateModeHighlights(for: .photo)
+        updateTopPills()
+        updateLensPills()
         requestPermissionsAndStart()
     }
 
@@ -52,6 +82,13 @@ final class CameraViewController: UIViewController {
         super.viewWillDisappear(animated)
         horizonLevelView.stop()
     }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        fallbackPreviewLayer?.frame = previewContainer.bounds
+    }
+
+    // MARK: - Viewfinder
 
     private func setupPreview() {
         previewContainer.frame = view.bounds
@@ -76,13 +113,15 @@ final class CameraViewController: UIViewController {
             self.fallbackPreviewLayer = layer
         }
 
+        shutterFlashView.frame = view.bounds
+        shutterFlashView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        shutterFlashView.backgroundColor = .black
+        shutterFlashView.alpha = 0
+        shutterFlashView.isUserInteractionEnabled = false
+        view.addSubview(shutterFlashView)
+
         let tap = UITapGestureRecognizer(target: self, action: #selector(handlePreviewTap(_:)))
         previewContainer.addGestureRecognizer(tap)
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        fallbackPreviewLayer?.frame = previewContainer.bounds
     }
 
     private func setupOverlays() {
@@ -102,6 +141,16 @@ final class CameraViewController: UIViewController {
         vuMeterView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(vuMeterView)
 
+        statusPill.font = .systemFont(ofSize: 11, weight: .semibold)
+        statusPill.textColor = .white
+        statusPill.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+        statusPill.textAlignment = .center
+        statusPill.layer.cornerRadius = 11
+        statusPill.clipsToBounds = true
+        statusPill.alpha = 0
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(statusPill)
+
         NSLayoutConstraint.activate([
             framingGuideView.topAnchor.constraint(equalTo: view.topAnchor),
             framingGuideView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -113,119 +162,229 @@ final class CameraViewController: UIViewController {
             horizonLevelView.widthAnchor.constraint(equalToConstant: 140),
             horizonLevelView.heightAnchor.constraint(equalToConstant: 24),
 
-            histogramView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 52),
+            histogramView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 60),
             histogramView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-            histogramView.widthAnchor.constraint(equalToConstant: 112),
-            histogramView.heightAnchor.constraint(equalToConstant: 44),
+            histogramView.widthAnchor.constraint(equalToConstant: 104),
+            histogramView.heightAnchor.constraint(equalToConstant: 38),
 
-            vuMeterView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 56),
+            vuMeterView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 64),
             vuMeterView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-            vuMeterView.widthAnchor.constraint(equalToConstant: 110),
-            vuMeterView.heightAnchor.constraint(equalToConstant: 8)
+            vuMeterView.widthAnchor.constraint(equalToConstant: 106),
+            vuMeterView.heightAnchor.constraint(equalToConstant: 7),
+
+            statusPill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 60),
+            statusPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            statusPill.heightAnchor.constraint(equalToConstant: 22),
+            statusPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 110)
         ])
     }
 
-    private func setupControls() {
-        // Top HUD bar
-        statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        statusLabel.textColor = .white
-        statusLabel.text = "\(DeviceCapabilities.current.machineIdentifier) · HDR+ Ready"
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+    // MARK: - iOS 18 Top Chrome
 
-        proButton.setTitle("AUTO", for: .normal)
-        proButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .bold)
-        proButton.setTitleColor(.white, for: .normal)
-        proButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
-        proButton.layer.cornerRadius = 10
-        proButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+    private func setupTopBar() {
+        topBar.backgroundColor = UIColor.black.withAlphaComponent(0.38)
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(topBar)
+
+        styleMiniPill(rawPill, title: "RAW")
+        rawPill.addTarget(self, action: #selector(toggleRawSave), for: .touchUpInside)
+
+        styleMiniPill(hdrPill, title: "HDR+")
+        hdrPill.addTarget(self, action: #selector(toggleHDRNet), for: .touchUpInside)
+
+        chevronButton.setImage(UIImage(systemName: "chevron.down"), for: .normal)
+        chevronButton.tintColor = .white
+        chevronButton.backgroundColor = UIColor.white.withAlphaComponent(0.16)
+        chevronButton.layer.cornerRadius = 14
+        chevronButton.addTarget(self, action: #selector(toggleProDrawer), for: .touchUpInside)
+        chevronButton.translatesAutoresizingMaskIntoConstraints = false
+
+        styleMiniPill(proButton, title: "PRO")
         proButton.addTarget(self, action: #selector(toggleProMode), for: .touchUpInside)
-        proButton.translatesAutoresizingMaskIntoConstraints = false
 
-        lensButton.setTitle("1×", for: .normal)
-        lensButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
-        lensButton.setTitleColor(.systemYellow, for: .normal)
-        lensButton.backgroundColor = UIColor.black.withAlphaComponent(0.55)
-        lensButton.layer.cornerRadius = 14
-        lensButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        lensButton.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        lensButton.isHidden = !captureEngine.hasTelephotoLens
-        lensButton.addTarget(self, action: #selector(toggleLens), for: .touchUpInside)
-        lensButton.translatesAutoresizingMaskIntoConstraints = false
-
-        settingsButton.setTitle("⚙︎", for: .normal)
-        settingsButton.titleLabel?.font = .systemFont(ofSize: 20, weight: .medium)
-        settingsButton.setTitleColor(.white, for: .normal)
+        settingsButton.setImage(UIImage(systemName: "gearshape.fill"), for: .normal)
+        settingsButton.tintColor = .white
         settingsButton.addTarget(self, action: #selector(openSettings), for: .touchUpInside)
         settingsButton.translatesAutoresizingMaskIntoConstraints = false
 
-        view.addSubview(statusLabel)
-        view.addSubview(proButton)
-        view.addSubview(lensButton)
-        view.addSubview(settingsButton)
+        [rawPill, hdrPill, chevronButton, proButton, settingsButton].forEach { topBar.addSubview($0) }
 
-        // Semi-auto + Pro dials
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: view.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 48),
+
+            rawPill.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 14),
+            rawPill.bottomAnchor.constraint(equalTo: topBar.bottomAnchor, constant: -10),
+            rawPill.heightAnchor.constraint(equalToConstant: 24),
+
+            hdrPill.leadingAnchor.constraint(equalTo: rawPill.trailingAnchor, constant: 8),
+            hdrPill.centerYAnchor.constraint(equalTo: rawPill.centerYAnchor),
+            hdrPill.heightAnchor.constraint(equalToConstant: 24),
+
+            chevronButton.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
+            chevronButton.centerYAnchor.constraint(equalTo: rawPill.centerYAnchor),
+            chevronButton.widthAnchor.constraint(equalToConstant: 28),
+            chevronButton.heightAnchor.constraint(equalToConstant: 28),
+
+            settingsButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -14),
+            settingsButton.centerYAnchor.constraint(equalTo: rawPill.centerYAnchor),
+            settingsButton.widthAnchor.constraint(equalToConstant: 28),
+            settingsButton.heightAnchor.constraint(equalToConstant: 28),
+
+            proButton.trailingAnchor.constraint(equalTo: settingsButton.leadingAnchor, constant: -10),
+            proButton.centerYAnchor.constraint(equalTo: rawPill.centerYAnchor),
+            proButton.heightAnchor.constraint(equalToConstant: 24)
+        ])
+    }
+
+    private func styleMiniPill(_ btn: UIButton, title: String) {
+        btn.setTitle(title, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 10, weight: .bold)
+        btn.layer.cornerRadius = 12
+        btn.layer.borderWidth = 0.75
+        btn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 9, bottom: 3, right: 9)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    // MARK: - Collapsible iOS 18 Pro Drawer
+
+    private func setupProDrawer() {
+        proDrawer.layer.cornerRadius = 16
+        proDrawer.clipsToBounds = true
+        proDrawer.alpha = 0
+        proDrawer.isHidden = true
+        proDrawer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(proDrawer)
+
         dialsView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(dialsView)
+        proDrawer.contentView.addSubview(dialsView)
 
-        // Mode switcher
-        modeControl.selectedSegmentIndex = 0
-        modeControl.selectedSegmentTintColor = .systemYellow
-        modeControl.setTitleTextAttributes([.foregroundColor: UIColor.black, .font: UIFont.systemFont(ofSize: 11, weight: .bold)], for: .selected)
-        modeControl.setTitleTextAttributes([.foregroundColor: UIColor.white, .font: UIFont.systemFont(ofSize: 11, weight: .semibold)], for: .normal)
-        modeControl.backgroundColor = UIColor.black.withAlphaComponent(0.5)
-        modeControl.addTarget(self, action: #selector(modeChanged), for: .valueChanged)
-        modeControl.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(modeControl)
+        NSLayoutConstraint.activate([
+            dialsView.leadingAnchor.constraint(equalTo: proDrawer.contentView.leadingAnchor, constant: 10),
+            dialsView.trailingAnchor.constraint(equalTo: proDrawer.contentView.trailingAnchor, constant: -10),
+            dialsView.topAnchor.constraint(equalTo: proDrawer.contentView.topAnchor, constant: 8),
+            dialsView.bottomAnchor.constraint(equalTo: proDrawer.contentView.bottomAnchor, constant: -8)
+        ])
+    }
 
-        // Shutter button
-        shutterButton.backgroundColor = .white
-        shutterButton.layer.cornerRadius = 34
-        shutterButton.layer.borderWidth = 4
-        shutterButton.layer.borderColor = UIColor.white.withAlphaComponent(0.45).cgColor
-        shutterButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
-        shutterButton.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(shutterButton)
+    // MARK: - iOS 18 Bottom Chrome
 
-        // Thumbnail preview
-        thumbnailView.backgroundColor = UIColor.white.withAlphaComponent(0.15)
-        thumbnailView.layer.cornerRadius = 8
+    private func setupBottomBar() {
+        bottomBar.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bottomBar)
+
+        // Floating circular 1× / 2× lens pills
+        lensPillStack.axis = .horizontal
+        lensPillStack.spacing = 10
+        lensPillStack.alignment = .center
+        lensPillStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(lensPillStack)
+
+        for (btn, title, action) in [
+            (lens1xBtn, "1×", #selector(selectWideLens)),
+            (lens2xBtn, "2×", #selector(selectTeleLens))
+        ] {
+            btn.setTitle(title, for: .normal)
+            btn.layer.cornerRadius = 17
+            btn.addTarget(self, action: action, for: .touchUpInside)
+            btn.translatesAutoresizingMaskIntoConstraints = false
+            btn.widthAnchor.constraint(equalToConstant: 34).isActive = true
+            btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            lensPillStack.addArrangedSubview(btn)
+        }
+        lens2xBtn.isHidden = !captureEngine.hasTelephotoLens
+
+        // iOS 18 Mode Carousel
+        modeButtonsStack.axis = .horizontal
+        modeButtonsStack.spacing = 22
+        modeButtonsStack.alignment = .center
+        modeButtonsStack.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.addSubview(modeButtonsStack)
+
+        for (idx, mode) in CaptureMode.allCases.enumerated() {
+            let btn = UIButton(type: .system)
+            btn.setTitle(mode.rawValue, for: .normal)
+            btn.tag = idx
+            btn.addTarget(self, action: #selector(modeButtonTapped(_:)), for: .touchUpInside)
+            modeButtons[mode] = btn
+            modeButtonsStack.addArrangedSubview(btn)
+        }
+
+        // Iconic Double-Ring iOS 18 Shutter Button
+        shutterOuterRing.backgroundColor = .clear
+        shutterOuterRing.layer.cornerRadius = 36
+        shutterOuterRing.layer.borderWidth = 3.5
+        shutterOuterRing.layer.borderColor = UIColor.white.cgColor
+        shutterOuterRing.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.addSubview(shutterOuterRing)
+
+        shutterInnerButton.backgroundColor = .white
+        shutterInnerButton.layer.cornerRadius = 29
+        shutterInnerButton.addTarget(self, action: #selector(shutterTapped), for: .touchUpInside)
+        shutterInnerButton.translatesAutoresizingMaskIntoConstraints = false
+        shutterOuterRing.addSubview(shutterInnerButton)
+
+        // Rounded-square Photo Library Thumbnail
+        thumbnailView.backgroundColor = UIColor.white.withAlphaComponent(0.14)
+        thumbnailView.layer.cornerRadius = 10
+        thumbnailView.layer.borderWidth = 1
+        thumbnailView.layer.borderColor = UIColor.white.withAlphaComponent(0.25).cgColor
         thumbnailView.clipsToBounds = true
         thumbnailView.contentMode = .scaleAspectFill
         thumbnailView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(thumbnailView)
+        bottomBar.addSubview(thumbnailView)
+
+        // Pro Controls Circular Toggle Button (bottom right)
+        proDrawerToggleBtn.setImage(UIImage(systemName: "slider.horizontal.3"), for: .normal)
+        proDrawerToggleBtn.tintColor = .white
+        proDrawerToggleBtn.backgroundColor = UIColor.white.withAlphaComponent(0.16)
+        proDrawerToggleBtn.layer.cornerRadius = 22
+        proDrawerToggleBtn.addTarget(self, action: #selector(toggleProDrawer), for: .touchUpInside)
+        proDrawerToggleBtn.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.addSubview(proDrawerToggleBtn)
 
         NSLayoutConstraint.activate([
-            statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -146),
 
-            settingsButton.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
-            settingsButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+            lensPillStack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            lensPillStack.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -10),
 
-            proButton.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
-            proButton.trailingAnchor.constraint(equalTo: settingsButton.leadingAnchor, constant: -10),
+            proDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            proDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            proDrawer.bottomAnchor.constraint(equalTo: lensPillStack.topAnchor, constant: -10),
 
-            lensButton.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
-            lensButton.trailingAnchor.constraint(equalTo: proButton.leadingAnchor, constant: -8),
+            modeButtonsStack.centerXAnchor.constraint(equalTo: bottomBar.centerXAnchor),
+            modeButtonsStack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 14),
 
-            dialsView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-            dialsView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-            dialsView.bottomAnchor.constraint(equalTo: modeControl.topAnchor, constant: -12),
+            shutterOuterRing.centerXAnchor.constraint(equalTo: bottomBar.centerXAnchor),
+            shutterOuterRing.topAnchor.constraint(equalTo: modeButtonsStack.bottomAnchor, constant: 18),
+            shutterOuterRing.widthAnchor.constraint(equalToConstant: 72),
+            shutterOuterRing.heightAnchor.constraint(equalToConstant: 72),
 
-            modeControl.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            modeControl.bottomAnchor.constraint(equalTo: shutterButton.topAnchor, constant: -16),
-            modeControl.widthAnchor.constraint(equalToConstant: 280),
+            shutterInnerButton.centerXAnchor.constraint(equalTo: shutterOuterRing.centerXAnchor),
+            shutterInnerButton.centerYAnchor.constraint(equalTo: shutterOuterRing.centerYAnchor),
+            shutterInnerButton.widthAnchor.constraint(equalToConstant: 58),
+            shutterInnerButton.heightAnchor.constraint(equalToConstant: 58),
 
-            shutterButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            shutterButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18),
-            shutterButton.widthAnchor.constraint(equalToConstant: 68),
-            shutterButton.heightAnchor.constraint(equalToConstant: 68),
-
-            thumbnailView.centerYAnchor.constraint(equalTo: shutterButton.centerYAnchor),
-            thumbnailView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            thumbnailView.centerYAnchor.constraint(equalTo: shutterOuterRing.centerYAnchor),
+            thumbnailView.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 26),
             thumbnailView.widthAnchor.constraint(equalToConstant: 48),
-            thumbnailView.heightAnchor.constraint(equalToConstant: 48)
+            thumbnailView.heightAnchor.constraint(equalToConstant: 48),
+
+            proDrawerToggleBtn.centerYAnchor.constraint(equalTo: shutterOuterRing.centerYAnchor),
+            proDrawerToggleBtn.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -26),
+            proDrawerToggleBtn.widthAnchor.constraint(equalToConstant: 44),
+            proDrawerToggleBtn.heightAnchor.constraint(equalToConstant: 44)
         ])
     }
+
+    // MARK: - Wiring & Actions
 
     private func wireCallbacks() {
         captureEngine.onPreviewFrame = { [weak self] pb in
@@ -234,7 +393,7 @@ final class CameraViewController: UIViewController {
 
         captureEngine.onCaptureStatus = { [weak self] msg in
             DispatchQueue.main.async {
-                self?.statusLabel.text = msg
+                self?.showStatusPill(msg, autoHide: !msg.contains("REC") && !msg.contains("Merging") && !msg.contains("Capturing"))
             }
         }
 
@@ -256,7 +415,24 @@ final class CameraViewController: UIViewController {
             guard let self = self else { return }
             self.previewRenderer.overrides = ov
             self.captureEngine.applyManualOverrides(ov)
-            self.updateProBadge(ov)
+            self.updateTopPills()
+        }
+    }
+
+    private func showStatusPill(_ text: String, autoHide: Bool) {
+        statusHideWorkItem?.cancel()
+        statusPill.text = "  \(text)  "
+        UIView.animate(withDuration: 0.16) {
+            self.statusPill.alpha = 1
+        }
+        if autoHide {
+            let item = DispatchWorkItem { [weak self] in
+                UIView.animate(withDuration: 0.28) {
+                    self?.statusPill.alpha = 0
+                }
+            }
+            statusHideWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
         }
     }
 
@@ -274,55 +450,140 @@ final class CameraViewController: UIViewController {
         captureEngine.focusAt(devicePoint: norm)
     }
 
+    @objc private func toggleRawSave() {
+        settings.saveDualDNGAndHEIC.toggle()
+        updateTopPills()
+        showStatusPill(settings.saveDualDNGAndHEIC ? "RAW + JPEG ON" : "RAW OFF", autoHide: true)
+    }
+
+    @objc private func toggleHDRNet() {
+        settings.enableHDRNet.toggle()
+        updateTopPills()
+        showStatusPill(settings.enableHDRNet ? "HDR+ / HDRNet ON" : "HDR+ Fast Mode", autoHide: true)
+    }
+
+    @objc private func toggleProDrawer() {
+        proDrawerVisible.toggle()
+        if proDrawerVisible {
+            proDrawer.isHidden = false
+        }
+        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
+            self.proDrawer.alpha = self.proDrawerVisible ? 1 : 0
+            self.chevronButton.transform = self.proDrawerVisible ? CGAffineTransform(rotationAngle: .pi) : .identity
+            self.proDrawerToggleBtn.backgroundColor = self.proDrawerVisible ? self.iosYellow : UIColor.white.withAlphaComponent(0.16)
+            self.proDrawerToggleBtn.tintColor = self.proDrawerVisible ? .black : .white
+        } completion: { _ in
+            if !self.proDrawerVisible {
+                self.proDrawer.isHidden = true
+            }
+        }
+    }
+
     @objc private func toggleProMode() {
         var ov = dialsView.overrides
         ov.proModeEnabled.toggle()
         if !ov.proModeEnabled {
             ov.resetLocks()
+        } else if !proDrawerVisible {
+            toggleProDrawer()
         }
         dialsView.overrides = ov
         dialsView.refreshChips()
         previewRenderer.overrides = ov
         captureEngine.applyManualOverrides(ov)
-        updateProBadge(ov)
+        updateTopPills()
     }
 
-    private func updateProBadge(_ ov: ManualOverrides) {
-        let manual = ov.proModeEnabled || ov.hasAnyManualLock
-        proButton.setTitle(manual ? "PRO" : "AUTO", for: .normal)
-        proButton.setTitleColor(manual ? .black : .white, for: .normal)
-        proButton.backgroundColor = manual ? .systemYellow : UIColor.black.withAlphaComponent(0.55)
+    private func updateTopPills() {
+        let ov = dialsView.overrides
+        let isPro = ov.proModeEnabled || ov.hasAnyManualLock
+
+        rawPill.setTitleColor(settings.saveDualDNGAndHEIC ? .black : .white, for: .normal)
+        rawPill.backgroundColor = settings.saveDualDNGAndHEIC ? iosYellow : UIColor.white.withAlphaComponent(0.12)
+        rawPill.layer.borderColor = (settings.saveDualDNGAndHEIC ? iosYellow : UIColor.white.withAlphaComponent(0.35)).cgColor
+
+        hdrPill.setTitleColor(settings.enableHDRNet ? .black : .white, for: .normal)
+        hdrPill.backgroundColor = settings.enableHDRNet ? iosYellow : UIColor.white.withAlphaComponent(0.12)
+        hdrPill.layer.borderColor = (settings.enableHDRNet ? iosYellow : UIColor.white.withAlphaComponent(0.35)).cgColor
+
+        proButton.setTitle(isPro ? "PRO" : "AUTO", for: .normal)
+        proButton.setTitleColor(isPro ? .black : .white, for: .normal)
+        proButton.backgroundColor = isPro ? iosYellow : UIColor.white.withAlphaComponent(0.14)
+        proButton.layer.borderColor = (isPro ? iosYellow : UIColor.white.withAlphaComponent(0.35)).cgColor
     }
 
-    @objc private func toggleLens() {
-        let next: LensKind = (captureEngine.activeLens == .wide) ? .tele : .wide
-        captureEngine.switchLens(next)
-        lensButton.setTitle(next.rawValue, for: .normal)
+    @objc private func selectWideLens() {
+        captureEngine.switchLens(.wide)
+        updateLensPills()
     }
 
-    @objc private func modeChanged() {
-        let mode = CaptureMode.allCases[modeControl.selectedSegmentIndex]
+    @objc private func selectTeleLens() {
+        captureEngine.switchLens(.tele)
+        updateLensPills()
+    }
+
+    private func updateLensPills() {
+        let isWide = captureEngine.activeLens == .wide
+        for (btn, active) in [(lens1xBtn, isWide), (lens2xBtn, !isWide)] {
+            btn.backgroundColor = UIColor.black.withAlphaComponent(active ? 0.65 : 0.38)
+            btn.setTitleColor(active ? iosYellow : .white, for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: active ? 12 : 11, weight: .bold)
+            btn.transform = active ? CGAffineTransform(scaleX: 1.08, y: 1.08) : .identity
+        }
+    }
+
+    @objc private func modeButtonTapped(_ sender: UIButton) {
+        let mode = CaptureMode.allCases[sender.tag]
         captureEngine.setMode(mode)
+        updateModeHighlights(for: mode)
+
         let isVideo = (mode == .video)
         vuMeterView.isHidden = !isVideo
-        shutterButton.backgroundColor = isVideo ? .systemRed : .white
+        UIView.animate(withDuration: 0.18) {
+            self.shutterInnerButton.backgroundColor = isVideo ? .systemRed : .white
+            self.shutterInnerButton.layer.cornerRadius = 29
+        }
         if isVideo {
-            statusLabel.text = "\(settings.videoResolution.rawValue) · \(settings.videoFPS.label) · \(settings.shutterAngle.label)"
-        } else {
-            statusLabel.text = "\(mode.rawValue) · HDR+ \(settings.enableHDRNet ? "+ HDRNet" : "")"
+            showStatusPill("\(settings.videoResolution.rawValue) · \(settings.videoFPS.label) · \(settings.shutterAngle.label)", autoHide: true)
+        }
+    }
+
+    private func updateModeHighlights(for active: CaptureMode) {
+        for (mode, btn) in modeButtons {
+            let isSelected = mode == active
+            btn.setTitleColor(isSelected ? iosYellow : UIColor.white.withAlphaComponent(0.72), for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: 12, weight: isSelected ? .bold : .semibold)
         }
     }
 
     @objc private func shutterTapped() {
+        haptic.impactOccurred()
+        UIView.animate(withDuration: 0.08, animations: {
+            self.shutterInnerButton.transform = CGAffineTransform(scaleX: 0.86, y: 0.86)
+        }) { _ in
+            UIView.animate(withDuration: 0.14) {
+                self.shutterInnerButton.transform = .identity
+            }
+        }
+
         if captureEngine.currentMode == .video {
             captureEngine.toggleVideoRecording { [weak self] recording, msg in
                 self?.isRecordingVideo = recording
-                self?.statusLabel.text = msg
+                self?.showStatusPill(msg, autoHide: !recording)
                 UIView.animate(withDuration: 0.18) {
-                    self?.shutterButton.layer.cornerRadius = recording ? 12 : 34
+                    self?.shutterInnerButton.layer.cornerRadius = recording ? 8 : 29
+                    self?.shutterInnerButton.transform = recording ? CGAffineTransform(scaleX: 0.62, y: 0.62) : .identity
                 }
             }
         } else {
+            // Instant iOS-style viewfinder flash feedback
+            UIView.animate(withDuration: 0.06, animations: {
+                self.shutterFlashView.alpha = 0.72
+            }) { _ in
+                UIView.animate(withDuration: 0.18) {
+                    self.shutterFlashView.alpha = 0
+                }
+            }
             captureEngine.triggerPhotoCapture()
         }
     }
@@ -340,6 +601,7 @@ final class CameraViewController: UIViewController {
             }
             self.captureEngine.audioMonitor.selectInputPort(uid: self.settings.selectedMicUID)
             self.captureEngine.applyFormatAndOverrides()
+            self.updateTopPills()
             if self.settings.raiseJetsamLimit {
                 _ = gcam_set_jetsam_limit_mb(Int32(DeviceCapabilities.current.targetJetsamLimitMB))
             }
