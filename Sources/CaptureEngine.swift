@@ -30,11 +30,15 @@ final class CaptureEngine: NSObject {
     var onCaptureStatus: ((String) -> Void)?
     var onPhotoSaved: ((UIImage?) -> Void)?
 
-    // Burst collection
-    private var burstFrames: [CIImage] = []
+    // Fast live-stream burst collector (captures 4 frames in ~130ms with zero ISP stall!)
+    private let burstLock = NSLock()
+    private var isCollectingStreamBurst = false
+    private var streamBurstTarget = 0
+    private var streamBurstFrames: [CIImage] = []
+    private var streamBurstStartTime: CFAbsoluteTime = 0
     private var burstPrimaryDNG: Data?
-    private var pendingBurstCount = 0
-    private var expectedBurstCount = 1
+    private var awaitingDNG = false
+    private var burstTimeoutWorkItem: DispatchWorkItem?
 
     // Optional ZSL ring buffer (BGRA frames when toggled on)
     private let zslLock = NSLock()
@@ -288,47 +292,93 @@ final class CaptureEngine: NSObject {
             return
         }
 
-        // Fast ZSL path if enabled and ring buffer already has frames
+        // Instant ZSL path if enabled and ring buffer already has frames
         if currentMode == .photo && settings.enableZSLBuffer {
             zslLock.lock()
             let buffered = zslRing
             zslLock.unlock()
-            if buffered.count >= min(3, frameCount) {
+            if buffered.count >= min(2, frameCount) {
+                let take = Array(buffered.suffix(frameCount))
                 DispatchQueue.main.async {
-                    self.onCaptureStatus?("HDR+ ZSL merging \(buffered.count) frames…")
+                    self.onCaptureStatus?("ZSL merging \(take.count)f…")
                 }
-                finishBurstMerge(frames: Array(buffered.suffix(frameCount)), rawDNG: nil)
+                finishBurstMerge(frames: take, rawDNG: nil, captureMs: 0)
                 return
             }
         }
 
-        sessionQueue.async {
-            self.burstFrames.removeAll(keepingCapacity: true)
-            self.burstPrimaryDNG = nil
-            self.expectedBurstCount = frameCount
-            self.pendingBurstCount = frameCount
+        // Fast stream burst: grabs frames directly from AVCaptureVideoDataOutput at 30-60fps
+        // (4 frames = ~130ms instead of 8-10s waiting on serialized AVCapturePhotoOutput).
+        burstLock.lock()
+        guard !isCollectingStreamBurst else {
+            burstLock.unlock()
+            return
+        }
+        isCollectingStreamBurst = true
+        streamBurstTarget = frameCount
+        streamBurstFrames.removeAll(keepingCapacity: true)
+        streamBurstStartTime = CFAbsoluteTimeGetCurrent()
+        burstPrimaryDNG = nil
+        awaitingDNG = settings.saveDualDNGAndHEIC && !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+        let shouldFireDNG = awaitingDNG
+        burstLock.unlock()
 
-            DispatchQueue.main.async {
-                self.onCaptureStatus?("Capturing \(frameCount) frame burst…")
-            }
+        DispatchQueue.main.async {
+            self.onCaptureStatus?("Burst \(frameCount)f…")
+        }
 
-            let rawTypes = self.photoOutput.availableRawPhotoPixelFormatTypes
-            for i in 0..<frameCount {
-                let photoSettings: AVCapturePhotoSettings
-                if i == 0, self.settings.saveDualDNGAndHEIC, let rawType = rawTypes.first {
-                    photoSettings = AVCapturePhotoSettings(
-                        rawPixelFormatType: rawType,
-                        processedFormat: [AVVideoCodecKey: AVVideoCodecType.jpeg]
-                    )
-                } else {
-                    photoSettings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
-                }
-                photoSettings.isHighResolutionPhotoEnabled = true
-                // Prioritize capture speed on secondary burst frames so Apple's ISP doesn't add 1.5s/frame lag
-                photoSettings.photoQualityPrioritization = (i == 0) ? .balanced : .speed
-                self.photoOutput.capturePhoto(with: photoSettings, delegate: self)
+        // Safety watchdog so UI can NEVER hang even if a DNG callback drops
+        burstTimeoutWorkItem?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            self?.finalizeStreamBurstIfReady(force: true)
+        }
+        burstTimeoutWorkItem = watchdog
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.5, execute: watchdog)
+
+        if shouldFireDNG, let rawType = photoOutput.availableRawPhotoPixelFormatTypes.first {
+            sessionQueue.async {
+                let dngSettings = AVCapturePhotoSettings(rawPixelFormatType: rawType)
+                dngSettings.isHighResolutionPhotoEnabled = true
+                dngSettings.photoQualityPrioritization = .speed
+                self.photoOutput.capturePhoto(with: dngSettings, delegate: self)
             }
         }
+    }
+
+    private func finalizeStreamBurstIfReady(force: Bool) {
+        burstLock.lock()
+        guard isCollectingStreamBurst else {
+            burstLock.unlock()
+            return
+        }
+        let framesDone = streamBurstFrames.count >= streamBurstTarget
+        let dngDone = !awaitingDNG
+        if !force && !(framesDone && dngDone) {
+            burstLock.unlock()
+            return
+        }
+        isCollectingStreamBurst = false
+        awaitingDNG = false
+        let captured = streamBurstFrames
+        let dng = burstPrimaryDNG
+        let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - streamBurstStartTime) * 1000.0)
+        streamBurstFrames.removeAll()
+        burstPrimaryDNG = nil
+        burstLock.unlock()
+
+        burstTimeoutWorkItem?.cancel()
+        burstTimeoutWorkItem = nil
+
+        guard !captured.isEmpty else {
+            DispatchQueue.main.async {
+                self.onCaptureStatus?("No frames captured")
+            }
+            return
+        }
+        DispatchQueue.main.async {
+            self.onCaptureStatus?("Merging \(captured.count)f (\(elapsedMs)ms)…")
+        }
+        finishBurstMerge(frames: captured, rawDNG: dng, captureMs: elapsedMs)
     }
 
     func toggleVideoRecording(completion: @escaping (Bool, String) -> Void) {
@@ -358,8 +408,9 @@ final class CaptureEngine: NSObject {
         }
     }
 
-    private func finishBurstMerge(frames: [CIImage], rawDNG: Data?) {
+    private func finishBurstMerge(frames: [CIImage], rawDNG: Data?, captureMs: Int) {
         guard let processor = hdrPlusProcessor else { return }
+        let mergeStart = CFAbsoluteTimeGetCurrent()
         let useSuperRes = settings.enableSuperResZoom && activeLens == .tele
         processor.mergeAndDevelop(
             frames: frames,
@@ -370,13 +421,14 @@ final class CaptureEngine: NSObject {
             highlights: overrides.highlightsAmount
         ) { [weak self] finalImage in
             guard let self = self else { return }
+            let mergeMs = Int((CFAbsoluteTimeGetCurrent() - mergeStart) * 1000.0)
             processor.saveToPhotos(
                 image: finalImage,
                 rawDNGData: self.settings.saveDualDNGAndHEIC ? rawDNG : nil
             )
             self.onPhotoSaved?(finalImage)
-            let dngTag = (rawDNG != nil && self.settings.saveDualDNGAndHEIC) ? " + DNG" : ""
-            self.onCaptureStatus?("Saved HDR+ (\(frames.count)f)\(dngTag)")
+            let dngTag = (rawDNG != nil && self.settings.saveDualDNGAndHEIC) ? "+DNG" : ""
+            self.onCaptureStatus?("HDR+ \(frames.count)f\(dngTag) · \(captureMs + mergeMs)ms")
         }
     }
 }
@@ -387,29 +439,15 @@ extension CaptureEngine: AVCapturePhotoCaptureDelegate {
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
+        burstLock.lock()
         if let err = error {
-            NSLog("[GCamJB] Photo capture error: %@", err.localizedDescription)
-        } else if let data = photo.fileDataRepresentation() {
-            if photo.isRawPhoto {
-                burstPrimaryDNG = data
-                return // DNG paired with the processed frame from shot 0
-            }
-            if let ci = CIImage(data: data) {
-                burstFrames.append(ci)
-            }
+            NSLog("[GCamJB] DNG capture error: %@", err.localizedDescription)
+        } else if photo.isRawPhoto, let data = photo.fileDataRepresentation() {
+            burstPrimaryDNG = data
         }
-
-        pendingBurstCount -= 1
-        if pendingBurstCount <= 0 {
-            let captured = burstFrames
-            let dng = burstPrimaryDNG
-            burstFrames.removeAll()
-            burstPrimaryDNG = nil
-            DispatchQueue.main.async {
-                self.onCaptureStatus?("Merging \(captured.count) frames…")
-            }
-            finishBurstMerge(frames: captured, rawDNG: dng)
-        }
+        awaitingDNG = false
+        burstLock.unlock()
+        finalizeStreamBurstIfReady(force: false)
     }
 }
 
@@ -429,6 +467,22 @@ extension CaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
 
         if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
             onPreviewFrame?(pb)
+
+            // Collect live burst frames at full stream fps (~30fps => 4f in ~130ms!)
+            var readyToFinalize = false
+            burstLock.lock()
+            if isCollectingStreamBurst && streamBurstFrames.count < streamBurstTarget {
+                // Copy CIImage immediately while pixelBuffer is valid
+                let ci = CIImage(cvPixelBuffer: pb)
+                streamBurstFrames.append(ci)
+                if streamBurstFrames.count >= streamBurstTarget {
+                    readyToFinalize = true
+                }
+            }
+            burstLock.unlock()
+            if readyToFinalize {
+                finalizeStreamBurstIfReady(force: false)
+            }
 
             if settings.enableZSLBuffer && currentMode == .photo {
                 let ci = CIImage(cvPixelBuffer: pb)
