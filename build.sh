@@ -7,7 +7,7 @@ SDK="$THEOS/sdks/iPhoneOS16.5.sdk"
 BIN="$THEOS/toolchain/linux/iphone/bin"
 RT="$THEOS/toolchain/linux/iphone/lib/clang/13.0.0/lib/darwin/libclang_rt.ios.a"
 LDID="$(command -v ldid || echo "$THEOS/toolchain/linux/iphone/bin/ldid")"
-VERSION="0.1.0"
+VERSION="0.1.1"
 PKG="com.zeroahmed.gcamjb"
 
 rm -rf "$ROOT/build"
@@ -47,6 +47,7 @@ stage_deb() {
   cp "$ROOT/build/GCamJB" "$stage${app_dir}/GCamJB"
   chmod 0755 "$stage${app_dir}/GCamJB"
   cp "$ROOT/Resources/Info.plist" "$stage${app_dir}/Info.plist"
+  cp "$ROOT/Resources/"AppIcon*.png "$stage${app_dir}/"
   sed "s/^Architecture:.*/Architecture: ${arch}/" "$ROOT/control" > "$stage/DEBIAN/control"
   cat > "$stage/DEBIAN/postinst" <<EOF
 #!/bin/sh
@@ -68,6 +69,7 @@ mkdir -p "$ROOT/build/ipa/Payload/GCamJB.app"
 cp "$ROOT/build/GCamJB" "$ROOT/build/ipa/Payload/GCamJB.app/GCamJB"
 chmod 0755 "$ROOT/build/ipa/Payload/GCamJB.app/GCamJB"
 cp "$ROOT/Resources/Info.plist" "$ROOT/build/ipa/Payload/GCamJB.app/Info.plist"
+cp "$ROOT/Resources/"AppIcon*.png "$ROOT/build/ipa/Payload/GCamJB.app/"
 (cd "$ROOT/build/ipa" && zip -qr "$ROOT/build/GCamJB.ipa" Payload)
 
 ls -lh "$ROOT/build/"*.deb "$ROOT/build/GCamJB.ipa"

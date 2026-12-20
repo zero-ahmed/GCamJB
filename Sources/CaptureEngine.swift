@@ -44,8 +44,10 @@ final class CaptureEngine: NSObject {
     private var hdrNetProcessor: HDRNetProcessor?
 
     func attachMetal(renderer: MetalPreviewRenderer) {
-        self.hdrPlusProcessor = HDRPlusProcessor(device: renderer.device, library: renderer.library)
-        self.hdrNetProcessor = HDRNetProcessor(device: renderer.device, library: renderer.library)
+        if let dev = renderer.device {
+            self.hdrPlusProcessor = HDRPlusProcessor(device: dev, library: renderer.library)
+            self.hdrNetProcessor = HDRNetProcessor(device: dev, library: renderer.library)
+        }
     }
 
     var hasTelephotoLens: Bool {

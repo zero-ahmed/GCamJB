@@ -8,7 +8,9 @@ final class CameraViewController: UIViewController {
     private let previewRenderer = MetalPreviewRenderer()
     private let settings = SettingsStore.shared
 
-    private var mtkView: MTKView!
+    private var mtkView: MTKView?
+    private var fallbackPreviewLayer: AVCaptureVideoPreviewLayer?
+    private let previewContainer = UIView()
     private let framingGuideView = FramingGuideView()
     private let horizonLevelView = HorizonLevelView()
     private let histogramView = HistogramView()
@@ -52,23 +54,35 @@ final class CameraViewController: UIViewController {
     }
 
     private func setupPreview() {
-        mtkView = MTKView(frame: view.bounds, device: previewRenderer.device)
-        mtkView.delegate = previewRenderer
-        mtkView.framebufferOnly = false
-        mtkView.colorPixelFormat = .bgra8Unorm
-        mtkView.preferredFramesPerSecond = 60
-        mtkView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(mtkView)
+        previewContainer.frame = view.bounds
+        previewContainer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        previewContainer.backgroundColor = .black
+        view.addSubview(previewContainer)
+
+        if let dev = previewRenderer.device {
+            let mtk = MTKView(frame: previewContainer.bounds, device: dev)
+            mtk.delegate = previewRenderer
+            mtk.framebufferOnly = false
+            mtk.colorPixelFormat = .bgra8Unorm
+            mtk.preferredFramesPerSecond = 60
+            mtk.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            previewContainer.addSubview(mtk)
+            self.mtkView = mtk
+        } else {
+            let layer = AVCaptureVideoPreviewLayer(session: captureEngine.session)
+            layer.videoGravity = .resizeAspectFill
+            layer.frame = previewContainer.bounds
+            previewContainer.layer.addSublayer(layer)
+            self.fallbackPreviewLayer = layer
+        }
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handlePreviewTap(_:)))
-        mtkView.addGestureRecognizer(tap)
+        previewContainer.addGestureRecognizer(tap)
+    }
 
-        NSLayoutConstraint.activate([
-            mtkView.topAnchor.constraint(equalTo: view.topAnchor),
-            mtkView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            mtkView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            mtkView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        fallbackPreviewLayer?.frame = previewContainer.bounds
     }
 
     private func setupOverlays() {
@@ -255,8 +269,8 @@ final class CameraViewController: UIViewController {
     }
 
     @objc private func handlePreviewTap(_ gesture: UITapGestureRecognizer) {
-        let pt = gesture.location(in: mtkView)
-        let norm = CGPoint(x: pt.x / max(1, mtkView.bounds.width), y: pt.y / max(1, mtkView.bounds.height))
+        let pt = gesture.location(in: previewContainer)
+        let norm = CGPoint(x: pt.x / max(1, previewContainer.bounds.width), y: pt.y / max(1, previewContainer.bounds.height))
         captureEngine.focusAt(devicePoint: norm)
     }
 

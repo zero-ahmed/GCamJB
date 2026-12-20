@@ -17,9 +17,9 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
         var pad0: Float
     }
 
-    let device: MTLDevice
+    let device: MTLDevice?
     let library: MTLLibrary?
-    private let commandQueue: MTLCommandQueue
+    private let commandQueue: MTLCommandQueue?
     private var renderPipeline: MTLRenderPipelineState?
     private var histogramPipeline: MTLComputePipelineState?
     private var textureCache: CVMetalTextureCache?
@@ -32,29 +32,41 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
     var settings = SettingsStore.shared
     var overrides = ManualOverrides()
     var onHistogramUpdate: (([UInt32]) -> Void)?
+    var metalErrorMessage: String?
 
     override init() {
-        guard let dev = MTLCreateSystemDefaultDevice(),
-              let queue = dev.makeCommandQueue() else {
-            fatalError("Metal is required for GCamJB")
-        }
+        let dev = MTLCreateSystemDefaultDevice()
         self.device = dev
-        self.commandQueue = queue
-        self.library = try? dev.makeLibrary(source: MetalShadersSource.librarySource, options: nil)
+        self.commandQueue = dev?.makeCommandQueue()
+        if let dev = dev {
+            do {
+                self.library = try dev.makeLibrary(source: MetalShadersSource.librarySource, options: nil)
+            } catch {
+                self.library = nil
+                self.metalErrorMessage = "Shader compile error: \(error.localizedDescription)"
+                NSLog("[GCamJB] Metal shader compile failed: %@", error.localizedDescription)
+            }
+        } else {
+            self.library = nil
+            self.metalErrorMessage = "MTLCreateSystemDefaultDevice returned nil"
+            NSLog("[GCamJB] MTLCreateSystemDefaultDevice returned nil")
+        }
         super.init()
 
-        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
-        self.histogramBuffer = dev.makeBuffer(length: 256 * MemoryLayout<UInt32>.size, options: .storageModeShared)
+        if let dev = dev {
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
+            self.histogramBuffer = dev.makeBuffer(length: 256 * MemoryLayout<UInt32>.size, options: .storageModeShared)
 
-        if let lib = self.library {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = lib.makeFunction(name: "fullscreenVertex")
-            desc.fragmentFunction = lib.makeFunction(name: "previewFragment")
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            self.renderPipeline = try? dev.makeRenderPipelineState(descriptor: desc)
+            if let lib = self.library {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = lib.makeFunction(name: "fullscreenVertex")
+                desc.fragmentFunction = lib.makeFunction(name: "previewFragment")
+                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                self.renderPipeline = try? dev.makeRenderPipelineState(descriptor: desc)
 
-            if let histFn = lib.makeFunction(name: "computeHistogram") {
-                self.histogramPipeline = try? dev.makeComputePipelineState(function: histFn)
+                if let histFn = lib.makeFunction(name: "computeHistogram") {
+                    self.histogramPipeline = try? dev.makeComputePipelineState(function: histFn)
+                }
             }
         }
     }
@@ -74,10 +86,11 @@ final class MetalPreviewRenderer: NSObject, MTKViewDelegate {
 
         guard let pb = pixelBuffer,
               let cache = textureCache,
+              let queue = commandQueue,
               let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
               let rps = renderPipeline,
-              let cmd = commandQueue.makeCommandBuffer() else { return }
+              let cmd = queue.makeCommandBuffer() else { return }
 
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)

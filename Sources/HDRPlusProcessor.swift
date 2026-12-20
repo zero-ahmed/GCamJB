@@ -10,6 +10,7 @@ final class HDRPlusProcessor {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let mergePipeline: MTLComputePipelineState?
+    private let normalizePipeline: MTLComputePipelineState?
     private let sharpenPipeline: MTLComputePipelineState?
     private let ciContext: CIContext
 
@@ -22,6 +23,12 @@ final class HDRPlusProcessor {
             self.mergePipeline = try? device.makeComputePipelineState(function: fn)
         } else {
             self.mergePipeline = nil
+        }
+
+        if let fn = library?.makeFunction(name: "hdrPlusNormalize") {
+            self.normalizePipeline = try? device.makeComputePipelineState(function: fn)
+        } else {
+            self.normalizePipeline = nil
         }
 
         if let fn = library?.makeFunction(name: "sharpenDenoise") {
@@ -175,6 +182,24 @@ final class HDRPlusProcessor {
     }
 
     private func normalizeAccumulator(accumTex: MTLTexture, weightTex: MTLTexture, extent: CGRect) -> CIImage? {
+        if let normPSO = normalizePipeline,
+           let normTex = makeEmptyTexture(width: accumTex.width, height: accumTex.height, pixelFormat: .rgba16Float),
+           let cmd = commandQueue.makeCommandBuffer(),
+           let enc = cmd.makeComputeCommandEncoder() {
+            enc.setComputePipelineState(normPSO)
+            enc.setTexture(accumTex, index: 0)
+            enc.setTexture(weightTex, index: 1)
+            enc.setTexture(normTex, index: 2)
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            let grid = MTLSize(width: (accumTex.width + 15) / 16, height: (accumTex.height + 15) / 16, depth: 1)
+            enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            if let normCI = CIImage(mtlTexture: normTex, options: [.colorSpace: CGColorSpaceCreateDeviceRGB()]) {
+                return normCI.cropped(to: CGRect(x: 0, y: 0, width: extent.width, height: extent.height))
+            }
+        }
         guard let accCI = CIImage(mtlTexture: accumTex, options: [.colorSpace: CGColorSpaceCreateDeviceRGB()]) else {
             return nil
         }

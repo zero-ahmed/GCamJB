@@ -170,6 +170,19 @@ enum MetalShadersSource {
         weightTex.write(float4(prevW + w, 0.0, 0.0, 1.0), gid);
     }
 
+    // Divide accumulated HDR+ burst sum by accumulated per-pixel weights
+    kernel void hdrPlusNormalize(
+        texture2d<float, access::read> accumTex [[texture(0)]],
+        texture2d<float, access::read> weightTex [[texture(1)]],
+        texture2d<float, access::write> outputTex [[texture(2)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= accumTex.get_width() || gid.y >= accumTex.get_height()) return;
+        float4 acc = accumTex.read(gid);
+        float w = max(weightTex.read(gid).r, 1.0);
+        outputTex.write(float4(clamp(acc.rgb / w, 0.0, 1.0), 1.0), gid);
+    }
+
     // HDRNet Custom Metal BilateralSliceApply kernel
     // Samples a 3D bilateral grid of affine coefficients (3x4 per node) using
     // full-res pixel luminance as the guide map and applies the transform.
