@@ -47,7 +47,7 @@ final class CaptureEngine: NSObject {
 
     private var hdrPlusProcessor: HDRPlusProcessor?
     private var hdrNetProcessor: HDRNetProcessor?
-    private let fallbackCIContext = CIContext(options: nil)
+    private lazy var fallbackCIContext = CIContext(options: [.useSoftwareRenderer: true])
 
     func attachMetal(renderer: MetalPreviewRenderer) {
         if let dev = renderer.device {
@@ -452,6 +452,39 @@ final class CaptureEngine: NSObject {
         }
     }
 
+    /// Copies a 32BGRA CVPixelBuffer into an immutable CGImage using pure CPU memory
+    /// (zero Metal/OpenGL dependency, safe even when GPU contexts are unavailable).
+    private func copyCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let totalBytes = bytesPerRow * height
+        guard width > 0, height > 0, totalBytes > 0 else { return nil }
+
+        let data = Data(bytes: baseAddress, count: totalBytes) as CFData
+        guard let provider = CGDataProvider(data: data) else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+    }
+
     private func saveMediaToPhotos(image: UIImage?, rawDNGData: Data?, completion: @escaping (Bool, String?) -> Void) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -522,9 +555,8 @@ extension CaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
             burstLock.unlock()
 
             if shouldCopyFrame {
-                // Snapshot into an immutable CGImage immediately so CVPixelBuffer reuse never corrupts the frame
-                let ciRaw = CIImage(cvPixelBuffer: pb)
-                if let cg = fallbackCIContext.createCGImage(ciRaw, from: ciRaw.extent) {
+                // Zero-GPU BGRA snapshot directly from CVPixelBuffer (never touches GL/Metal)
+                if let cg = self.copyCGImage(from: pb) {
                     let safeCI = CIImage(cgImage: cg)
                     burstLock.lock()
                     if isCollectingStreamBurst && streamBurstFrames.count < streamBurstTarget {
