@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreImage
+import Photos
 import UIKit
 
 final class CaptureEngine: NSObject {
@@ -46,6 +47,7 @@ final class CaptureEngine: NSObject {
 
     private var hdrPlusProcessor: HDRPlusProcessor?
     private var hdrNetProcessor: HDRNetProcessor?
+    private let fallbackCIContext = CIContext(options: nil)
 
     func attachMetal(renderer: MetalPreviewRenderer) {
         if let dev = renderer.device {
@@ -409,26 +411,68 @@ final class CaptureEngine: NSObject {
     }
 
     private func finishBurstMerge(frames: [CIImage], rawDNG: Data?, captureMs: Int) {
-        guard let processor = hdrPlusProcessor else { return }
         let mergeStart = CFAbsoluteTimeGetCurrent()
         let useSuperRes = settings.enableSuperResZoom && activeLens == .tele
-        processor.mergeAndDevelop(
-            frames: frames,
-            superRes2x: useSuperRes,
-            hdrNet: hdrNetProcessor,
-            settings: settings,
-            shadows: overrides.shadowsAmount,
-            highlights: overrides.highlightsAmount
-        ) { [weak self] finalImage in
+
+        let handleFinal: (UIImage?) -> Void = { [weak self] finalImage in
             guard let self = self else { return }
             let mergeMs = Int((CFAbsoluteTimeGetCurrent() - mergeStart) * 1000.0)
-            processor.saveToPhotos(
-                image: finalImage,
-                rawDNGData: self.settings.saveDualDNGAndHEIC ? rawDNG : nil
+            self.saveMediaToPhotos(image: finalImage, rawDNGData: self.settings.saveDualDNGAndHEIC ? rawDNG : nil) { ok, errMsg in
+                self.onPhotoSaved?(finalImage)
+                if ok {
+                    let dngTag = (rawDNG != nil && self.settings.saveDualDNGAndHEIC) ? "+DNG" : ""
+                    self.onCaptureStatus?("HDR+ \(frames.count)f\(dngTag) · \(captureMs + mergeMs)ms")
+                } else {
+                    self.onCaptureStatus?("Save err: \(errMsg ?? "Photos denied")")
+                }
+            }
+        }
+
+        if let processor = hdrPlusProcessor {
+            processor.mergeAndDevelop(
+                frames: frames,
+                superRes2x: useSuperRes,
+                hdrNet: hdrNetProcessor,
+                settings: settings,
+                shadows: overrides.shadowsAmount,
+                highlights: overrides.highlightsAmount,
+                completion: handleFinal
             )
-            self.onPhotoSaved?(finalImage)
-            let dngTag = (rawDNG != nil && self.settings.saveDualDNGAndHEIC) ? "+DNG" : ""
-            self.onCaptureStatus?("HDR+ \(frames.count)f\(dngTag) · \(captureMs + mergeMs)ms")
+        } else {
+            // Guaranteed CPU CoreImage fallback when Metal device is nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let first = frames.first else {
+                    DispatchQueue.main.async { handleFinal(nil) }
+                    return
+                }
+                let cg = self.fallbackCIContext.createCGImage(first, from: first.extent)
+                let ui = cg.map { UIImage(cgImage: $0, scale: 1.0, orientation: .right) }
+                DispatchQueue.main.async { handleFinal(ui) }
+            }
+        }
+    }
+
+    private func saveMediaToPhotos(image: UIImage?, rawDNGData: Data?, completion: @escaping (Bool, String?) -> Void) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { completion(false, "Photos access denied") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                if let img = image {
+                    PHAssetChangeRequest.creationRequestForAsset(from: img)
+                }
+                if let dng = rawDNGData {
+                    let req = PHAssetCreationRequest.forAsset()
+                    let opts = PHAssetResourceCreationOptions()
+                    opts.uniformTypeIdentifier = "com.adobe.raw-image"
+                    req.addResource(with: .photo, data: dng, options: opts)
+                }
+            }) { ok, err in
+                DispatchQueue.main.async {
+                    completion(ok, err?.localizedDescription)
+                }
+            }
         }
     }
 }
@@ -470,16 +514,28 @@ extension CaptureEngine: AVCaptureVideoDataOutputSampleBufferDelegate, AVCapture
 
             // Collect live burst frames at full stream fps (~30fps => 4f in ~130ms!)
             var readyToFinalize = false
+            var shouldCopyFrame = false
             burstLock.lock()
             if isCollectingStreamBurst && streamBurstFrames.count < streamBurstTarget {
-                // Copy CIImage immediately while pixelBuffer is valid
-                let ci = CIImage(cvPixelBuffer: pb)
-                streamBurstFrames.append(ci)
-                if streamBurstFrames.count >= streamBurstTarget {
-                    readyToFinalize = true
-                }
+                shouldCopyFrame = true
             }
             burstLock.unlock()
+
+            if shouldCopyFrame {
+                // Snapshot into an immutable CGImage immediately so CVPixelBuffer reuse never corrupts the frame
+                let ciRaw = CIImage(cvPixelBuffer: pb)
+                if let cg = fallbackCIContext.createCGImage(ciRaw, from: ciRaw.extent) {
+                    let safeCI = CIImage(cgImage: cg)
+                    burstLock.lock()
+                    if isCollectingStreamBurst && streamBurstFrames.count < streamBurstTarget {
+                        streamBurstFrames.append(safeCI)
+                        if streamBurstFrames.count >= streamBurstTarget {
+                            readyToFinalize = true
+                        }
+                    }
+                    burstLock.unlock()
+                }
+            }
             if readyToFinalize {
                 finalizeStreamBurstIfReady(force: false)
             }

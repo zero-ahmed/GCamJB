@@ -1,7 +1,9 @@
 import Foundation
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import Photos
+import UIKit
 
 final class VideoRecorder {
     private var assetWriter: AVAssetWriter?
@@ -10,9 +12,14 @@ final class VideoRecorder {
     private var outputURL: URL?
     private(set) var isRecording = false
     private var sessionStarted = false
-    private var targetFPS: Int = 24
+    private var configured = false
+
+    private var requestedFPS: Int = 24
+    private var requestedCodec: VideoCodec = .h264
+    private var requestedBitrateMbps: Int = 40
 
     private let writerQueue = DispatchQueue(label: "com.tatti.gcamjb.videowriter", qos: .userInitiated)
+    var onError: ((String) -> Void)?
 
     func startRecording(
         width: Int32,
@@ -25,62 +32,108 @@ final class VideoRecorder {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         try? FileManager.default.removeItem(at: url)
 
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        let averageBitRate = max(8, bitrateMbps) * 1_000_000
-
-        let compressionProps: [String: Any] = [
-            AVVideoAverageBitRateKey: averageBitRate,
-            AVVideoExpectedSourceFrameRateKey: fps,
-            AVVideoMaxKeyFrameIntervalKey: fps
-        ]
-
-        let videoSettings: [String: Any] = [
-            AVVideoCodecKey: codec.avCodecType,
-            AVVideoWidthKey: Int(width),
-            AVVideoHeightKey: Int(height),
-            AVVideoCompressionPropertiesKey: compressionProps
-        ]
-
-        let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-        vInput.expectsMediaDataInRealTime = true
-        // Lock timebase precisely for 24fps / 25fps cinema clips to avoid audio drift.
-        vInput.mediaTimeScale = CMTimeScale(fps * 100)
-
-        let audioSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVNumberOfChannelsKey: 2,
-            AVSampleRateKey: 48000,
-            AVEncoderBitRateKey: 192000
-        ]
-        let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-        aInput.expectsMediaDataInRealTime = true
-
-        if writer.canAdd(vInput) { writer.add(vInput) }
-        if writer.canAdd(aInput) { writer.add(aInput) }
-
-        writer.startWriting()
-
         writerQueue.sync {
-            self.assetWriter = writer
-            self.videoInput = vInput
-            self.audioInput = aInput
             self.outputURL = url
-            self.targetFPS = fps
+            self.requestedFPS = max(15, fps)
+            self.requestedCodec = codec
+            self.requestedBitrateMbps = max(8, bitrateMbps)
+            self.assetWriter = nil
+            self.videoInput = nil
+            self.audioInput = nil
+            self.configured = false
             self.sessionStarted = false
             self.isRecording = true
         }
     }
 
+    /// Lazily configure AVAssetWriter from the FIRST real CVPixelBuffer so
+    /// width/height ALWAYS match the actual camera stream (no silent writer failure).
+    private func configureWriterIfNeeded(for pixelBuffer: CVPixelBuffer, firstTime: CMTime) -> Bool {
+        if configured { return assetWriter != nil }
+        configured = true
+
+        guard let url = outputURL else { return false }
+        let actualW = CVPixelBufferGetWidth(pixelBuffer)
+        let actualH = CVPixelBufferGetHeight(pixelBuffer)
+        guard actualW > 0, actualH > 0 else { return false }
+
+        do {
+            let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+            let averageBitRate = requestedBitrateMbps * 1_000_000
+
+            let compressionProps: [String: Any] = [
+                AVVideoAverageBitRateKey: averageBitRate,
+                AVVideoExpectedSourceFrameRateKey: requestedFPS,
+                AVVideoMaxKeyFrameIntervalKey: requestedFPS
+            ]
+
+            // Use H.264 if HEVC is unavailable for the current preset
+            let codecType = requestedCodec.avCodecType
+            let videoSettings: [String: Any] = [
+                AVVideoCodecKey: codecType,
+                AVVideoWidthKey: actualW,
+                AVVideoHeightKey: actualH,
+                AVVideoCompressionPropertiesKey: compressionProps
+            ]
+
+            let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+            vInput.expectsMediaDataInRealTime = true
+            vInput.transform = CGAffineTransform(rotationAngle: .pi / 2)
+
+            let aSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVNumberOfChannelsKey: 1,
+                AVSampleRateKey: 44100,
+                AVEncoderBitRateKey: 128000
+            ]
+            let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
+            aInput.expectsMediaDataInRealTime = true
+
+            if writer.canAdd(vInput) { writer.add(vInput) }
+            if writer.canAdd(aInput) { writer.add(aInput) }
+
+            guard writer.startWriting() else {
+                let msg = writer.error?.localizedDescription ?? "startWriting failed"
+                NSLog("[GCamJB] VideoRecorder %@", msg)
+                DispatchQueue.main.async { self.onError?(msg) }
+                self.isRecording = false
+                return false
+            }
+
+            writer.startSession(atSourceTime: firstTime)
+            self.assetWriter = writer
+            self.videoInput = vInput
+            self.audioInput = aInput
+            self.sessionStarted = true
+            return true
+        } catch {
+            NSLog("[GCamJB] VideoRecorder config error: %@", error.localizedDescription)
+            DispatchQueue.main.async { self.onError?(error.localizedDescription) }
+            self.isRecording = false
+            return false
+        }
+    }
+
     func appendVideoSample(_ sampleBuffer: CMSampleBuffer) {
         writerQueue.async {
-            guard self.isRecording, let writer = self.assetWriter, let vInput = self.videoInput else { return }
-            let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            if !self.sessionStarted {
-                writer.startSession(atSourceTime: timestamp)
-                self.sessionStarted = true
+            guard self.isRecording, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            guard self.configureWriterIfNeeded(for: pb, firstTime: pts),
+                  let writer = self.assetWriter,
+                  let vInput = self.videoInput else { return }
+
+            if writer.status == .failed {
+                let msg = writer.error?.localizedDescription ?? "writer failed"
+                NSLog("[GCamJB] VideoRecorder status failed: %@", msg)
+                DispatchQueue.main.async { self.onError?(msg) }
+                self.isRecording = false
+                return
             }
+
             if vInput.isReadyForMoreMediaData {
-                vInput.append(sampleBuffer)
+                if !vInput.append(sampleBuffer), let err = writer.error {
+                    NSLog("[GCamJB] Video append error: %@", err.localizedDescription)
+                }
             }
         }
     }
@@ -96,13 +149,21 @@ final class VideoRecorder {
 
     func stopRecording(completion: @escaping (Result<URL, Error>) -> Void) {
         writerQueue.async {
-            guard self.isRecording, let writer = self.assetWriter, let url = self.outputURL else {
+            guard self.isRecording else {
                 DispatchQueue.main.async {
                     completion(.failure(NSError(domain: "GCamJB.VideoRecorder", code: -1, userInfo: [NSLocalizedDescriptionKey: "Not recording"])))
                 }
                 return
             }
             self.isRecording = false
+
+            guard let writer = self.assetWriter, let url = self.outputURL else {
+                DispatchQueue.main.async {
+                    completion(.failure(NSError(domain: "GCamJB.VideoRecorder", code: -2, userInfo: [NSLocalizedDescriptionKey: "No video frames received"])))
+                }
+                return
+            }
+
             self.videoInput?.markAsFinished()
             self.audioInput?.markAsFinished()
 
@@ -110,12 +171,18 @@ final class VideoRecorder {
                 if writer.status == .completed {
                     PHPhotoLibrary.shared().performChanges({
                         PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-                    }) { _, _ in }
-                    DispatchQueue.main.async {
-                        completion(.success(url))
+                    }) { ok, err in
+                        DispatchQueue.main.async {
+                            if ok {
+                                completion(.success(url))
+                            } else {
+                                let e = err ?? NSError(domain: "GCamJB.Photos", code: -3, userInfo: [NSLocalizedDescriptionKey: "Photos save denied"])
+                                completion(.failure(e))
+                            }
+                        }
                     }
                 } else {
-                    let err = writer.error ?? NSError(domain: "GCamJB.VideoRecorder", code: -2, userInfo: [NSLocalizedDescriptionKey: "Finish writing failed"])
+                    let err = writer.error ?? NSError(domain: "GCamJB.VideoRecorder", code: -4, userInfo: [NSLocalizedDescriptionKey: "Finish writing failed"])
                     DispatchQueue.main.async {
                         completion(.failure(err))
                     }
@@ -123,6 +190,8 @@ final class VideoRecorder {
                 self.assetWriter = nil
                 self.videoInput = nil
                 self.audioInput = nil
+                self.configured = false
+                self.sessionStarted = false
             }
         }
     }

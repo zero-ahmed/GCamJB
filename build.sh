@@ -7,7 +7,7 @@ SDK="$THEOS/sdks/iPhoneOS16.5.sdk"
 BIN="$THEOS/toolchain/linux/iphone/bin"
 RT="$THEOS/toolchain/linux/iphone/lib/clang/13.0.0/lib/darwin/libclang_rt.ios.a"
 LDID="$(command -v ldid || echo "$THEOS/toolchain/linux/iphone/bin/ldid")"
-VERSION="0.2.1"
+VERSION="0.2.2"
 PKG="com.zeroahmed.gcamjb"
 
 rm -rf "$ROOT/build"

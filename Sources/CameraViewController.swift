@@ -2,6 +2,7 @@ import UIKit
 import SwiftUI
 import MetalKit
 import AVFoundation
+import Photos
 
 final class CameraViewController: UIViewController {
     private let captureEngine = CaptureEngine()
@@ -411,6 +412,15 @@ final class CameraViewController: UIViewController {
             self?.vuMeterView.update(rmsDB: rms, peakDB: peak)
         }
 
+        captureEngine.videoRecorder.onError = { [weak self] msg in
+            self?.isRecordingVideo = false
+            self?.showStatusPill("Video err: \(msg)", autoHide: true)
+            UIView.animate(withDuration: 0.18) {
+                self?.shutterInnerButton.layer.cornerRadius = 29
+                self?.shutterInnerButton.transform = .identity
+            }
+        }
+
         dialsView.onOverridesChanged = { [weak self] ov in
             guard let self = self else { return }
             self.previewRenderer.overrides = ov
@@ -442,6 +452,7 @@ final class CameraViewController: UIViewController {
             self.captureEngine.start()
         }
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in }
     }
 
     @objc private func handlePreviewTap(_ gesture: UITapGestureRecognizer) {
